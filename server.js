@@ -7,7 +7,7 @@ const { WebSocketServer } = require('ws');
 
 const PORT = parseInt(process.env.PORT || '10000', 10);
 const LOCAL_SSH_PORT = parseInt(process.env.LOCAL_SSH_PORT || '2222', 10);
-const WS_SECRET = process.env.WS_SECRET || '';
+const WS_CUTLERY = process.env.WS_CUTLERY || '';
 const CF_TUNNEL_TOKEN = process.env.CF_TUNNEL_TOKEN || '';
 const CLOUDFLARED_PATH = '/tmp/cloudflared';
 const CLOUDFLARED_URL =
@@ -75,8 +75,8 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ noServer: true });
 
 server.on('upgrade', (req, socket, head) => {
-  const secret = req.headers['x-ws-secret'];
-  if (!WS_SECRET || !safeEqual(String(secret || ''), WS_SECRET)) {
+  const token = req.headers['x-ws-cutlery'];
+  if (!WS_CUTLERY || !safeEqual(String(token || ''), WS_CUTLERY)) {
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     socket.destroy();
     return;
