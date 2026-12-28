@@ -2,16 +2,27 @@ const http = require('http');
 const net = require('net');
 const fs = require('fs');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const { WebSocketServer } = require('ws');
 
 const PORT = parseInt(process.env.PORT || '10000', 10);
 const LOCAL_SSH_PORT = parseInt(process.env.LOCAL_SSH_PORT || '2222', 10);
+const LOCAL_SOCKS_PORT = parseInt(process.env.LOCAL_SOCKS_PORT || '1080', 10);
 const WS_CUTLERY = process.env.WS_CUTLERY || '';
 const CF_TUNNEL_TOKEN = process.env.CF_TUNNEL_TOKEN || '';
+const USQUE_CONFIG = process.env.USQUE_CONFIG || '';
+
 const CLOUDFLARED_PATH = '/tmp/cloudflared';
 const CLOUDFLARED_URL =
   'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64';
+
+const USQUE_PATH = '/tmp/usque';
+const USQUE_ZIP = '/tmp/usque.zip';
+const USQUE_CONF_PATH = '/tmp/usque-config.json';
+const USQUE_URL =
+  'https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip';
+
+let usqueReady = false;
 
 function safeEqual(a, b) {
   if (!a || !b) return false;
@@ -53,8 +64,78 @@ function startCloudflared() {
   });
 }
 
+async function ensureUsque() {
+  if (!USQUE_CONFIG) {
+    console.warn('[usque] USQUE_CONFIG not set; skipping MASQUE SOCKS5 exit.');
+    return;
+  }
+  fs.writeFileSync(USQUE_CONF_PATH, USQUE_CONFIG, { mode: 0o600 });
+
+  if (!fs.existsSync(USQUE_PATH)) {
+    console.log('[usque] Downloading usque v5.0.0...');
+    const res = await fetch(USQUE_URL);
+    if (!res.ok) {
+      throw new Error(`Failed to download usque: HTTP ${res.status}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    fs.writeFileSync(USQUE_ZIP, buf);
+    try {
+      execFileSync('unzip', ['-o', USQUE_ZIP, '-d', '/tmp'], { stdio: 'inherit' });
+    } catch {
+      execFileSync('python3', ['-m', 'zipfile', '-e', USQUE_ZIP, '/tmp'], { stdio: 'inherit' });
+    }
+    fs.chmodSync(USQUE_PATH, 0o755);
+    console.log('[usque] Download & extract complete.');
+  }
+  startUsque();
+}
+
+function startUsque() {
+  console.log(`[usque] Starting MASQUE SOCKS5 proxy on 127.0.0.1:${LOCAL_SOCKS_PORT}...`);
+  const proc = spawn(
+    USQUE_PATH,
+    ['-c', USQUE_CONF_PATH, 'socks', '-b', '127.0.0.1', '-p', String(LOCAL_SOCKS_PORT)],
+    { stdio: 'inherit' }
+  );
+  usqueReady = true;
+  proc.on('exit', (code, signal) => {
+    usqueReady = false;
+    console.error(`[usque] Exited (code=${code}, signal=${signal}); restarting in 3s...`);
+    setTimeout(startUsque, 3000);
+  });
+}
+
 let controlWs = null;
 const pending = new Map(); // id -> { sock, timer }
+
+function pipeWsAndTcp(ws, tcpSock) {
+  ws.on('message', (data, isBinary) => {
+    if (!tcpSock.destroyed) {
+      tcpSock.write(isBinary ? data : Buffer.from(data));
+    }
+  });
+  ws.on('close', () => {
+    if (!tcpSock.destroyed) tcpSock.end();
+  });
+  ws.on('error', () => {
+    if (!tcpSock.destroyed) tcpSock.destroy();
+  });
+
+  tcpSock.on('data', (chunk) => {
+    if (ws.readyState === 1) {
+      ws.send(chunk, { binary: true });
+    }
+  });
+  tcpSock.on('end', () => {
+    if (ws.readyState === 1) ws.close();
+  });
+  tcpSock.on('close', () => {
+    if (ws.readyState === 1) ws.close();
+  });
+  tcpSock.on('error', () => {
+    if (ws.readyState === 1) ws.terminate();
+  });
+}
 
 const server = http.createServer((req, res) => {
   if (req.url === '/' || req.url === '/health') {
@@ -63,6 +144,7 @@ const server = http.createServer((req, res) => {
       JSON.stringify({
         ok: true,
         controlConnected: Boolean(controlWs && controlWs.readyState === 1),
+        usqueReady,
         pending: pending.size,
       })
     );
@@ -121,35 +203,17 @@ server.on('upgrade', (req, socket, head) => {
 
     wss.handleUpgrade(req, socket, head, (ws) => {
       const tcpSock = entry.sock;
-
-      ws.on('message', (data, isBinary) => {
-        if (!tcpSock.destroyed) {
-          tcpSock.write(isBinary ? data : Buffer.from(data));
-        }
-      });
-      ws.on('close', () => {
-        if (!tcpSock.destroyed) tcpSock.end();
-      });
-      ws.on('error', () => {
-        if (!tcpSock.destroyed) tcpSock.destroy();
-      });
-
-      tcpSock.on('data', (chunk) => {
-        if (ws.readyState === 1) {
-          ws.send(chunk, { binary: true });
-        }
-      });
-      tcpSock.on('end', () => {
-        if (ws.readyState === 1) ws.close();
-      });
-      tcpSock.on('close', () => {
-        if (ws.readyState === 1) ws.close();
-      });
-      tcpSock.on('error', () => {
-        if (ws.readyState === 1) ws.terminate();
-      });
-
+      pipeWsAndTcp(ws, tcpSock);
       tcpSock.resume();
+    });
+    return;
+  }
+
+  // Forward raw SOCKS5 stream over WebSocket into local usque MASQUE proxy (127.0.0.1:1080)
+  if (url.pathname === '/proxy') {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const tcpSock = net.connect(LOCAL_SOCKS_PORT, '127.0.0.1');
+      pipeWsAndTcp(ws, tcpSock);
     });
     return;
   }
@@ -203,5 +267,8 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`[http] Render bridge listening on 0.0.0.0:${PORT}`);
   ensureCloudflared().catch((err) => {
     console.error('[cloudflared] Fatal startup error:', err);
+  });
+  ensureUsque().catch((err) => {
+    console.error('[usque] Fatal startup error:', err);
   });
 });
